@@ -1,7 +1,10 @@
-name: Make jar
+name: Build Xian Power jar
 on:
-  push:
   workflow_dispatch:
+  push:
+    paths:
+      - 'xianpower-mod.zip'
+      - '.github/workflows/xianpower.yml'
 jobs:
   jar:
     runs-on: ubuntu-latest
@@ -11,18 +14,19 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: 8.8
       - name: Unpack project
         run: |
           mkdir proj
-          unzip -q thanpisitkub-mod.zip -d proj
+          unzip -q xianpower-mod.zip -d proj
           B="$(find proj -name build.gradle | head -1)"
           echo "ROOT=$(dirname "$B")" >> "$GITHUB_ENV"
       - name: Build
         working-directory: ${{ env.ROOT }}
-        run: |
-          chmod +x gradlew
-          ./gradlew build --no-daemon
+        run: gradle build --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: thanpisitkub-jar
+          name: xianpower-jar
           path: ${{ env.ROOT }}/build/libs/*.jar
