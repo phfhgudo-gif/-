@@ -1,32 +1,105 @@
-name: Build Xian Power jar
+name: Build Xian Power
 on:
-  workflow_dispatch:
   push:
     paths:
       - 'xianpower-mod.zip'
-      - '.github/workflows/xianpower.yml'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
 jobs:
-  jar:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v3
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: 8.8
-      - name: Unpack project
+          gradle-version: '8.8'
+
+      - name: Unpack the project
         run: |
-          mkdir proj
-          unzip -q xianpower-mod.zip -d proj
-          B="$(find proj -name build.gradle | head -1)"
-          echo "ROOT=$(dirname "$B")" >> "$GITHUB_ENV"
+          unzip -q xianpower-mod.zip -d work
+          ls -la work/xianpower-mod
+
+      - name: Download Epic Fight 20.14.17 from Modrinth
+        id: dl
+        continue-on-error: true
+        working-directory: work/xianpower-mod
+        run: |
+          set -eo pipefail
+          mkdir -p libs
+          url=$(curl -fsSL -A "xianpower-build" -G "https://api.modrinth.com/v2/project/epic-fight/version" \
+                  --data-urlencode 'loaders=["forge"]' --data-urlencode 'game_versions=["1.20.1"]' \
+                | jq -r '[.[] | select(.version_number | contains("20.14.17"))][0] | (.files | (map(select(.primary == true)) + .)[0].url)')
+          echo "Epic Fight url: $url"
+          if [ -z "$url" ] || [ "$url" = "null" ]; then echo "Epic Fight 20.14.17 not found on Modrinth"; exit 1; fi
+          curl -fsSL -A "xianpower-build" -o libs/epicfight-20.14.17.jar "$url"
+          ls -l libs
+
+      - name: Generate textures and animation
+        id: gen
+        continue-on-error: true
+        working-directory: work/xianpower-mod
+        run: |
+          set -eo pipefail
+          pip install pillow numpy
+          python3 tools/gen_textures.py
+          python3 tools/gen_animation.py libs/epicfight-20.14.17.jar
+
       - name: Build
-        working-directory: ${{ env.ROOT }}
-        run: gradle build --no-daemon
-      - uses: actions/upload-artifact@v4
-        with:
-          name: xianpower-jar
-          path: ${{ env.ROOT }}/build/libs/*.jar
+        id: build
+        continue-on-error: true
+        working-directory: work/xianpower-mod
+        run: |
+          set -o pipefail
+          gradle build --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Collect results
+        if: always()
+        run: |
+          mkdir -p out
+          echo "download=${{ steps.dl.outcome }} generate=${{ steps.gen.outcome }} build=${{ steps.build.outcome }}" > out/status.txt
+          if [ -f work/xianpower-mod/build.log ]; then
+            grep -n -E "error:|FAILED|What went wrong|Could not|Execution failed|cannot find symbol|does not exist" work/xianpower-mod/build.log | head -150 > out/errors.txt || true
+            tail -n 120 work/xianpower-mod/build.log > out/tail.txt
+          fi
+          cat out/status.txt
+          if ls work/xianpower-mod/build/libs/xianpower-*.jar >/dev/null 2>&1; then
+            cp work/xianpower-mod/build/libs/xianpower-*.jar out/
+          fi
+
+      - name: Publish the jar to Releases
+        if: steps.build.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete xianpower-latest --yes --cleanup-tag || true
+          gh release create xianpower-latest out/xianpower-*.jar \
+            --title "Xian Power (build ${GITHUB_RUN_NUMBER})" \
+            --notes "Needs Forge 1.20.1 (47.3.0+) and Epic Fight 20.14.17."
+
+      - name: Publish error report
+        if: steps.build.outcome != 'success'
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          git checkout --orphan xianpower-build-errors
+          git rm -rf . > /dev/null 2>&1 || true
+          cp out/status.txt out/errors.txt out/tail.txt . 2>/dev/null || true
+          git add status.txt errors.txt tail.txt 2>/dev/null || true
+          git commit -m "build errors for ${GITHUB_SHA}" --allow-empty
+          git push -f origin xianpower-build-errors
+
+      - name: Fail the run when the build failed
+        if: steps.build.outcome != 'success'
+        run: exit 1
